@@ -1,4 +1,5 @@
-# Real-Time CDC Pipeline: Postgres -> Debezium -> Kafka -> Idempotent Consumer -> Analytics DB
+# Real-Time CDC Pipeline: 
+Postgres -> Debezium -> Kafka -> Idempotent Consumer -> Analytics DB
 
 ## Problem
 Analytics on the production OLTP DB slows the app, and batch jobs leave data stale.
