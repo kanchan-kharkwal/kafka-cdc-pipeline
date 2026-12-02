@@ -63,7 +63,7 @@ PostgreSQL is the OLTP source. ClickHouse as the OLAP sink.
 
 Requirements: Docker with Docker Compose, Python, and pip.
 
-Copy `.env.example` to `.env` and set a private `CLICKHOUSE_PASSWORD` before starting the services. The local `.env` is excluded from source control. Docker Compose and the Python clients use the same ClickHouse connection settings.
+In `.env` set a private `CLICKHOUSE_PASSWORD` before starting the services. The attached `.env` is a sample. Docker Compose and the Python clients use the same ClickHouse connection settings.
 
 Start the containers and install the Python dependencies:
 
