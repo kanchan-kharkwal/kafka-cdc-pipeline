@@ -1,22 +1,41 @@
 """Live view of the analytics sink. Run in its own terminal."""
-import os, time
-import psycopg2
+import os
+import time
+from pathlib import Path
 
-conn = psycopg2.connect(host=os.getenv("PGHOST", "localhost"), dbname="analytics",
-                        user="postgres", password="postgres")
-conn.autocommit = True
-cur = conn.cursor()
+import clickhouse_connect
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().with_name(".env"))
+
+clickhouse_password = os.getenv("CLICKHOUSE_PASSWORD")
+if not clickhouse_password:
+    raise RuntimeError("Set CLICKHOUSE_PASSWORD in .env or the environment")
+client = clickhouse_connect.get_client(
+    host=os.getenv("CLICKHOUSE_HOST", "localhost"),
+    port=int(os.getenv("CLICKHOUSE_PORT", "8123")),
+    username=os.getenv("CLICKHOUSE_USER", "analytics"),
+    password=clickhouse_password,
+    database=os.getenv("CLICKHOUSE_DATABASE", "analytics"),
+)
 while True:
-    cur.execute("""SELECT status, COUNT(*) FROM visits_current
-                   WHERE NOT is_deleted GROUP BY status ORDER BY status""")
-    status = cur.fetchall()
-    cur.execute("SELECT clinic_id, visits, ROUND(revenue::numeric,2) FROM revenue_per_clinic ORDER BY clinic_id")
-    rev = cur.fetchall()
-    cur.execute("""SELECT ROUND(AVG(EXTRACT(EPOCH FROM ingested_at)*1000 - source_ts_ms)),
-                          ROUND(MAX(EXTRACT(EPOCH FROM ingested_at)*1000 - source_ts_ms))
-                   FROM visits_current
-                   WHERE ingested_at > now() - interval '60 seconds'""")
-    lat = cur.fetchone()
+    status = client.query("""SELECT status, count() FROM visits_current
+                              WHERE is_deleted = 0 GROUP BY status ORDER BY status""").result_rows
+    rev = client.query("""SELECT clinic_id, visits, round(revenue, 2)
+                          FROM revenue_per_clinic ORDER BY clinic_id""").result_rows
+    lat = client.query("""SELECT
+                              round(avg(dateDiff(
+                                  'millisecond',
+                                  fromUnixTimestamp64Milli(toInt64(source_ts_ms)),
+                                  ingested_at
+                              ))),
+                              round(max(dateDiff(
+                                  'millisecond',
+                                  fromUnixTimestamp64Milli(toInt64(source_ts_ms)),
+                                  ingested_at
+                              )))
+                          FROM visits_current
+                          WHERE ingested_at > now64(3) - INTERVAL 60 SECOND""").result_rows[0]
     print("\033c", end="")
     print("=== LIVE ANALYTICS ===")
     print("Visits by status :", dict(status))

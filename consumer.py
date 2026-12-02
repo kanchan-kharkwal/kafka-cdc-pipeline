@@ -1,12 +1,21 @@
-"""Idempotent CDC consumer: Kafka -> analytics Postgres.
-- manual offset commit AFTER the DB commit  => at-least-once
-- upsert guarded by source LSN              => replays/out-of-order are harmless
+"""Idempotent CDC consumer: Kafka -> ClickHouse analytics.
+- manual offset commit AFTER ClickHouse inserts => at-least-once
+- latest state is selected by source LSN and Kafka position
 - deletes handled as soft-deletes via op='d'
 - malformed messages routed to a DLQ topic
 """
-import json, os, signal
-import psycopg2
+import json
+import os
+import signal
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import clickhouse_connect
 from confluent_kafka import Consumer, Producer
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 BOOTSTRAP = os.getenv("BOOTSTRAP", "localhost:9092")
 TOPICS = ["cdc.public.visits", "cdc.public.payments"]
@@ -16,55 +25,85 @@ REQUIRED = {
     "visits": {"visit_id", "clinic_id", "patient_name", "status", "updated_at"},
     "payments": {"payment_id", "visit_id", "amount", "status", "created_at"},
 }
-
-SQL = {
-"visits": """
-INSERT INTO visits_current
-  (visit_id, clinic_id, patient_name, status, updated_at, is_deleted, source_lsn, source_ts_ms)
-VALUES (%(visit_id)s, %(clinic_id)s, %(patient_name)s, %(status)s, %(updated_at)s,
-        %(is_deleted)s, %(lsn)s, %(ts)s)
-ON CONFLICT (visit_id) DO UPDATE SET
-  clinic_id=EXCLUDED.clinic_id, patient_name=EXCLUDED.patient_name, status=EXCLUDED.status,
-  updated_at=EXCLUDED.updated_at, is_deleted=EXCLUDED.is_deleted,
-  source_lsn=EXCLUDED.source_lsn, source_ts_ms=EXCLUDED.source_ts_ms, ingested_at=now()
-WHERE visits_current.source_lsn < EXCLUDED.source_lsn""",
-"payments": """
-INSERT INTO payments_current
-  (payment_id, visit_id, amount, status, created_at, is_deleted, source_lsn, source_ts_ms)
-VALUES (%(payment_id)s, %(visit_id)s, %(amount)s, %(status)s, %(created_at)s,
-        %(is_deleted)s, %(lsn)s, %(ts)s)
-ON CONFLICT (payment_id) DO UPDATE SET
-  visit_id=EXCLUDED.visit_id, amount=EXCLUDED.amount, status=EXCLUDED.status,
-  created_at=EXCLUDED.created_at, is_deleted=EXCLUDED.is_deleted,
-  source_lsn=EXCLUDED.source_lsn, source_ts_ms=EXCLUDED.source_ts_ms, ingested_at=now()
-WHERE payments_current.source_lsn < EXCLUDED.source_lsn""",
+COLUMNS = {
+    "visits_events": [
+        "visit_id", "clinic_id", "patient_name", "status", "updated_at",
+        "is_deleted", "source_lsn", "source_ts_ms", "kafka_partition",
+        "kafka_offset", "ingested_at",
+    ],
+    "payments_events": [
+        "payment_id", "visit_id", "amount", "status", "created_at",
+        "is_deleted", "source_lsn", "source_ts_ms", "kafka_partition",
+        "kafka_offset", "ingested_at",
+    ],
 }
 
-def parse(raw):
-    """Return (table, params). Raises on anything malformed -> goes to DLQ."""
+
+def parse_datetime(value):
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    if isinstance(value, str):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return value
+
+
+def parse(raw, partition, offset):
+    """Return (table, row). Raises on malformed events so they go to the DLQ."""
     event = json.loads(raw)
     op = event["op"]
     if op not in ("c", "u", "d", "r"):
         raise ValueError(f"unsupported op {op}")
+
     table = event["source"]["table"]
-    if table not in SQL:
+    if table not in REQUIRED:
         raise ValueError(f"unknown table {table}")
+
     row = event["before"] if op == "d" else event["after"]
     if not row:
         raise ValueError("missing row image")
+
     missing = REQUIRED[table] - row.keys()
     if missing:
         raise ValueError(f"missing columns {missing}")
-    params = dict(row)
-    params.update(is_deleted=(op == "d"),
-                  lsn=event["source"].get("lsn") or 0,
-                  ts=event["source"]["ts_ms"])
-    return table, params
+
+    source = event["source"]
+    common = [
+        op == "d",
+        int(source.get("lsn") or 0),
+        int(source["ts_ms"]),
+        partition,
+        offset,
+        datetime.now(timezone.utc),
+    ]
+    if table == "visits":
+        target = "visits_events"
+        data = [
+            int(row["visit_id"]),
+            int(row["clinic_id"]),
+            row["patient_name"],
+            row["status"],
+            parse_datetime(row["updated_at"]),
+        ]
+    else:
+        target = "payments_events"
+        data = [
+            int(row["payment_id"]),
+            int(row["visit_id"]),
+            Decimal(str(row["amount"])),
+            row["status"],
+            parse_datetime(row["created_at"]),
+        ]
+    return target, data + common
+
 
 running = True
+
+
 def stop(*_):
     global running
     running = False
+
+
 signal.signal(signal.SIGINT, stop)
 signal.signal(signal.SIGTERM, stop)
 
@@ -75,8 +114,16 @@ consumer = Consumer({
     "enable.auto.commit": False,
 })
 producer = Producer({"bootstrap.servers": BOOTSTRAP})
-db = psycopg2.connect(host=os.getenv("PGHOST", "localhost"), dbname="analytics",
-                      user="postgres", password="postgres")
+clickhouse_password = os.getenv("CLICKHOUSE_PASSWORD")
+if not clickhouse_password:
+    raise RuntimeError("Set CLICKHOUSE_PASSWORD in .env or the environment")
+client = clickhouse_connect.get_client(
+    host=os.getenv("CLICKHOUSE_HOST", "localhost"),
+    port=int(os.getenv("CLICKHOUSE_PORT", "8123")),
+    username=os.getenv("CLICKHOUSE_USER", "analytics"),
+    password=clickhouse_password,
+    database=os.getenv("CLICKHOUSE_DATABASE", "analytics"),
+)
 consumer.subscribe(TOPICS)
 print("Consumer started. Ctrl+C to stop.")
 total = dlq_count = 0
@@ -85,27 +132,38 @@ while running:
     msgs = consumer.consume(num_messages=200, timeout=1.0)
     if not msgs:
         continue
-    with db:                       # one DB transaction per batch
-        with db.cursor() as cur:
-            for m in msgs:
-                if m.error():
-                    print("Kafka error:", m.error())
-                    continue
-                if m.value() is None:      # tombstone
-                    continue
-                try:
-                    table, params = parse(m.value())
-                except Exception as e:
-                    producer.produce(DLQ, key=m.key(), value=m.value(),
-                                     headers={"error": str(e)[:200],
-                                              "source_topic": m.topic()})
-                    dlq_count += 1
-                    continue
-                cur.execute(SQL[table], params)
-                total += 1
+
+    batches = {"visits_events": [], "payments_events": []}
+    for msg in msgs:
+        if msg.error():
+            print("Kafka error:", msg.error())
+            continue
+        if msg.value() is None:
+            continue
+        try:
+            table, row = parse(msg.value(), msg.partition(), msg.offset())
+        except Exception as error:
+            producer.produce(
+                DLQ,
+                key=msg.key(),
+                value=msg.value(),
+                headers={
+                    "error": str(error)[:200],
+                    "source_topic": msg.topic(),
+                },
+            )
+            dlq_count += 1
+            continue
+        batches[table].append(row)
+
+    for table, rows in batches.items():
+        if rows:
+            client.insert(table, rows, column_names=COLUMNS[table])
+            total += len(rows)
+
     producer.flush()
-    consumer.commit(asynchronous=False)    # commit offsets only after DB commit
+    consumer.commit(asynchronous=False)
     print(f"applied={total} dlq={dlq_count}")
 
 consumer.close()
-db.close()
+client.close()
